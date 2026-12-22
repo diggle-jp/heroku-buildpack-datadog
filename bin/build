@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+buildpack_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+layers_dir="${1:-${CNB_LAYERS_DIR:-}}"
+
+header() {
+  echo "-----> $*"
+}
+
+indent() {
+  sed -u 's/^/       /'
+}
+
+fail() {
+  echo " !     $*" >&2
+  exit 1
+}
+
+download() {
+  local url=$1
+  local output=$2
+  local timeout=${DD_AGENT_DOWNLOAD_TIMEOUT:-300}
+
+  if command -v curl >/dev/null 2>&1; then
+    curl --fail --location --retry 3 --retry-delay 2 --max-time "$timeout" --silent --show-error "$url" --output "$output"
+  elif command -v wget >/dev/null 2>&1; then
+    wget --quiet --tries=3 --timeout="$timeout" --output-document="$output" "$url"
+  else
+    fail "curl or wget is required to download the Datadog Agent."
+  fi
+}
+
+checksum() {
+  local file=$1
+
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | awk '{print $1}'
+  else
+    shasum -a 256 "$file" | awk '{print $1}'
+  fi
+}
+
+target_arch() {
+  case "${CNB_TARGET_ARCH:-$(uname -m)}" in
+    x86_64|amd64)
+      echo "amd64"
+      ;;
+    *)
+      fail "datadog-heroku-agent is published for amd64 only. Current architecture: ${CNB_TARGET_ARCH:-$(uname -m)}"
+      ;;
+  esac
+}
+
+prune_agent() {
+  local root=$1
+  local agent_dir="$root/opt/datadog-agent"
+
+  rm -rf "$agent_dir/sources" \
+    "$agent_dir/embedded/share/doc" \
+    "$agent_dir/embedded/share/man" \
+    "$agent_dir/embedded/sbin/gstatus" \
+    "$agent_dir/embedded/.installed_by_pkg.txt" \
+    "$agent_dir/embedded/bin/system-probe" \
+    "$agent_dir/embedded/share/system-probe" \
+    "$agent_dir/embedded/bin/clang-bpf" \
+    "$agent_dir/embedded/bin/llc-bpf" \
+    "$agent_dir/embedded/bin/security-agent" \
+    "$agent_dir/embedded/bin/secret-generic-connector" \
+    "$agent_dir/embedded/nikos"
+
+  rm -rf "$agent_dir/embedded/lib"/libbcc* \
+    "$agent_dir/embedded/lib"/*.a \
+    "$agent_dir/embedded/lib/python"*/site-packages/Cryptodome/SelfTest
+
+  if [[ -d "$agent_dir/embedded/lib/python"*"/site-packages/botocore/data" ]]; then
+    local data_dir
+    for data_dir in "$agent_dir"/embedded/lib/python*/site-packages/botocore/data; do
+      local item
+      for item in "$data_dir"/*; do
+        [[ "$(basename "$item")" == "s3" ]] || rm -rf "$item"
+      done
+    done
+  fi
+}
+
+[[ -n "$layers_dir" ]] || fail "CNB layers directory is required."
+command -v dpkg-deb >/dev/null 2>&1 || fail "dpkg-deb is required to extract the Datadog Agent."
+
+read -r pinned_version pinned_sha256 < "$buildpack_dir/agent-version"
+agent_version="${DD_AGENT_VERSION:-$pinned_version}"
+agent_sha256="${DD_AGENT_SHA256:-}"
+if [[ -z "$agent_sha256" && "$agent_version" == "$pinned_version" ]]; then
+  agent_sha256="$pinned_sha256"
+fi
+[[ -n "$agent_sha256" ]] || fail "DD_AGENT_SHA256 is required when DD_AGENT_VERSION is not the pinned version."
+
+agent_arch="$(target_arch)"
+asset_name="datadog-heroku-agent_${agent_version}_${agent_arch}.deb"
+download_url="https://apt.datadoghq.com/pool/d/da/${asset_name}"
+
+layer_dir="$layers_dir/datadog"
+stamp="$agent_version $agent_arch $agent_sha256"
+
+header "Installing Datadog Agent ${agent_version}"
+echo "Using ${asset_name}" | indent
+
+if [[ -f "$layer_dir/stamp" && "$(cat "$layer_dir/stamp")" == "$stamp" && -x "$layer_dir/opt/datadog-agent/bin/agent/agent" && -x "$layer_dir/exec.d/start-agent" ]]; then
+  echo "Reusing cached Datadog Agent ${agent_version}" | indent
+else
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf "$tmp_dir"' EXIT
+
+  echo "Downloading ${download_url}" | indent
+  download "$download_url" "$tmp_dir/$asset_name"
+
+  actual_sha256="$(checksum "$tmp_dir/$asset_name")"
+  [[ "$actual_sha256" == "$agent_sha256" ]] || fail "Datadog Agent checksum mismatch."
+
+  rm -rf "$layer_dir"
+  mkdir -p "$layer_dir"
+  dpkg-deb -x "$tmp_dir/$asset_name" "$layer_dir"
+  prune_agent "$layer_dir"
+
+  [[ -x "$layer_dir/opt/datadog-agent/bin/agent/agent" ]] || fail "Datadog Agent binary was not installed."
+  [[ -x "$layer_dir/opt/datadog-agent/embedded/bin/trace-agent" ]] || fail "Datadog trace-agent was not installed."
+  [[ -f "$layer_dir/etc/datadog-agent/datadog.yaml.example" ]] || fail "Datadog Agent config example was not installed."
+
+  mkdir -p "$layer_dir/exec.d"
+  cp "$buildpack_dir/bin/start-agent" "$layer_dir/exec.d/start-agent"
+  chmod +x "$layer_dir/exec.d/start-agent"
+  printf '%s\n' "$stamp" > "$layer_dir/stamp"
+fi
+
+cat > "$layers_dir/datadog.toml" <<'EOF'
+[types]
+build = false
+cache = true
+launch = true
+EOF
+
+header "Datadog Agent installed"
+echo "Launch layer: $layer_dir" | indent

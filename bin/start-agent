@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+layer_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+agent_dir="$layer_dir/opt/datadog-agent"
+example_conf="$layer_dir/etc/datadog-agent/datadog.yaml.example"
+bundled_checks="$layer_dir/etc/datadog-agent/checks.d"
+state_dir="${DD_HEROKU_STATE_DIR:-/tmp/datadog}"
+conf_dir="$state_dir/conf"
+log_dir="$state_dir/log"
+run_dir="$state_dir/run"
+
+log() {
+  echo "datadog: $*"
+}
+
+if [[ -n "${DISABLE_DATADOG_AGENT:-}" ]]; then
+  log "Agent is disabled."
+  exit 0
+fi
+
+if [[ -z "${DD_API_KEY:-}" ]]; then
+  log "DD_API_KEY is not set. Agent was not started."
+  exit 0
+fi
+
+if [[ ! -x "$agent_dir/bin/agent/agent" || ! -x "$agent_dir/embedded/bin/trace-agent" ]]; then
+  log "Agent binaries are missing. Agent was not started."
+  exit 0
+fi
+
+mkdir -p "$conf_dir/conf.d" "$log_dir" "$run_dir"
+cp "$example_conf" "$conf_dir/datadog.yaml"
+cp -R "$layer_dir/etc/datadog-agent/conf.d/." "$conf_dir/conf.d/"
+
+app_dir="${CNB_APP_DIR:-$PWD}"
+app_conf="${DD_HEROKU_CONF_FOLDER:-$app_dir/datadog}"
+if [[ -d "$app_conf/conf.d" ]]; then
+  cp -R "$app_conf/conf.d/." "$conf_dir/conf.d/"
+fi
+if [[ -d "$app_conf/checks.d" ]]; then
+  mkdir -p "$conf_dir/checks.d"
+  cp -R "$app_conf/checks.d/." "$conf_dir/checks.d/"
+fi
+
+if [[ "${DD_ENABLE_HEROKU_POSTGRES:-}" == "true" ]]; then
+  postgres_url_var="${DD_POSTGRES_URL_VAR:-DATABASE_URL}"
+  postgres_url="${!postgres_url_var:-}"
+  if [[ "$postgres_url" =~ ^postgres(ql)?://([^:]+):([^@]+)@([^:]+):([^/]+)/(.*)$ ]]; then
+    mkdir -p "$conf_dir/conf.d/postgres.d"
+    cat > "$conf_dir/conf.d/postgres.d/conf.yaml" <<EOF
+init_config:
+instances:
+  - host: ${BASH_REMATCH[4]}
+    username: ${BASH_REMATCH[2]}
+    password: ${BASH_REMATCH[3]}
+    port: ${BASH_REMATCH[5]}
+    dbname: ${BASH_REMATCH[6]}
+    ssl: require
+EOF
+  fi
+fi
+
+if [[ "${DD_ENABLE_HEROKU_REDIS:-}" == "true" ]]; then
+  redis_url_var="${DD_REDIS_URL_VAR:-REDIS_URL}"
+  redis_url="${!redis_url_var:-}"
+  if [[ "$redis_url" =~ ^rediss?://([^:]*):([^@]+)@([^:]+):([^/]+)/?(.*)$ ]]; then
+    mkdir -p "$conf_dir/conf.d/redisdb.d"
+    cat > "$conf_dir/conf.d/redisdb.d/conf.yaml" <<EOF
+init_config:
+instances:
+  - host: ${BASH_REMATCH[3]}
+    password: ${BASH_REMATCH[2]}
+    port: ${BASH_REMATCH[4]}
+EOF
+    if [[ -n "${BASH_REMATCH[1]}" ]]; then
+      printf '    username: %s\n' "${BASH_REMATCH[1]}" >> "$conf_dir/conf.d/redisdb.d/conf.yaml"
+    fi
+    if [[ -n "${BASH_REMATCH[5]}" ]]; then
+      printf '    db: %s\n' "${BASH_REMATCH[5]}" >> "$conf_dir/conf.d/redisdb.d/conf.yaml"
+    fi
+    if [[ "$redis_url" == rediss://* ]]; then
+      printf '    ssl: true\n' >> "$conf_dir/conf.d/redisdb.d/conf.yaml"
+    fi
+  fi
+fi
+
+if [[ -f "$app_conf/prerun.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "$app_conf/prerun.sh"
+fi
+
+if [[ -z "${DD_HOSTNAME:-}" ]]; then
+  if [[ "${DD_DYNO_HOST:-}" == "true" && -n "${HEROKU_APP_NAME:-}" && -n "${DYNO:-}" ]]; then
+    export DD_HOSTNAME="${HEROKU_APP_NAME}.${DYNO}"
+  else
+    export DD_HOSTNAME="$(hostname)"
+  fi
+fi
+
+dyno_name="${DYNO:-unknown}"
+dyno_type="${dyno_name%%.*}"
+dyno_tags="dyno:${dyno_name} dynotype:${dyno_type}"
+if [[ -n "${HEROKU_APP_NAME:-}" ]]; then
+  dyno_tags="$dyno_tags appname:${HEROKU_APP_NAME}"
+fi
+if [[ -n "${DD_TAGS:-}" ]]; then
+  export DD_TAGS="$dyno_tags ${DD_TAGS//,/ }"
+else
+  export DD_TAGS="$dyno_tags"
+fi
+
+export DD_HEROKU_DYNO=true
+export DD_LOG_FILE="$log_dir/agent.log"
+export DD_APM_LOG_FILE="$log_dir/trace-agent.log"
+export DD_CONFD_PATH="$conf_dir/conf.d"
+export DD_ADDITIONAL_CHECKSD="${bundled_checks}"
+export DD_APM_RECEIVER_SOCKET="$run_dir/apm.socket"
+export DD_APM_ENABLED="${DD_APM_ENABLED:-true}"
+
+if [[ "${DD_DISABLE_HOST_METRICS:-}" == "true" ]]; then
+  find "$conf_dir/conf.d" -name conf.yaml.default -exec mv {} {}_disabled \;
+fi
+
+agent_env=(
+  "LD_LIBRARY_PATH=$agent_dir/embedded/lib"
+  "PYTHONPATH=$agent_dir/embedded/lib"
+)
+
+setsid env "${agent_env[@]}" "$agent_dir/bin/agent/agent" run -c "$conf_dir" >>"$log_dir/agent-stdout.log" 2>&1 < /dev/null &
+
+if [[ "${DD_APM_ENABLED,,}" != "false" ]]; then
+  setsid env "${agent_env[@]}" "$agent_dir/embedded/bin/trace-agent" run -c "$conf_dir" >>"$log_dir/trace-agent-stdout.log" 2>&1 < /dev/null &
+fi
+
+log "Agent started."
