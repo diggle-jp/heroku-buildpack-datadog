@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+build_dir=$PWD
+
+if [[ -f "$build_dir/Gemfile" ]] && grep -Eq "^[[:space:]]*gem[[:space:]]+['\"]datadog['\"]" "$build_dir/Gemfile"; then
+  exit 0
+fi
+
+if [[ -f "$build_dir/Gemfile.lock" ]] && grep -Eq "^[[:space:]]{4}datadog[[:space:]]+\(" "$build_dir/Gemfile.lock"; then
+  exit 0
+fi
+
+echo "Datadog buildpack requires a Gemfile with gem 'datadog'." >&2
+exit 100

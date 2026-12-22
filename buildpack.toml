@@ -1,0 +1,14 @@
+api = "0.10"
+
+[buildpack]
+id = "diggle-jp/datadog"
+version = "0.1.0"
+name = "Datadog Agent"
+homepage = "https://github.com/diggle-jp/heroku-buildpack-datadog"
+
+[[stacks]]
+id = "*"
+
+[[targets]]
+os = "linux"
+arch = "amd64"
